@@ -1,0 +1,262 @@
+#!/bin/bash
+
+# Control external monitor hardware speaker volume over DDC/CI (VCP 0x62) when
+# a DDC/CI-capable monitor is the active audio output, keeping the PipeWire sink
+# pinned at 100% to avoid double-attenuation.
+#
+# Automatically falls back to stock omarchy-audio-output-volume for headphones,
+# laptop speakers, TVs without DDC/CI, or monitors without VCP 0x62.
+
+set -uo pipefail
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-monitor-audio/config"
+STEP=1
+CACHE_TTL=3
+UNSUPPORTED_TTL=30
+MONITORS=""
+
+load_config() {
+  [[ -r $CONFIG_FILE ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%%#*}"
+    [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)[[:space:]]*$ ]] || continue
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    # Strip surrounding quotes and trailing whitespace
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ ( $val == \"*\" && $val == *\" ) || ( $val == \'*\' && $val == *\' ) ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    case "$key" in
+      STEP) [[ $val =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 50 )) && STEP="$val" ;;
+      CACHE_TTL) [[ $val =~ ^[0-9]+$ ]] && CACHE_TTL="$val" ;;
+      UNSUPPORTED_TTL) [[ $val =~ ^[0-9]+$ ]] && UNSUPPORTED_TTL="$val" ;;
+      MONITORS) MONITORS="$val" ;;
+    esac
+  done <"$CONFIG_FILE"
+}
+
+fallback() {
+  exec omarchy-audio-output-volume "$@"
+}
+
+action="${1:-}"
+if [[ -z $action ]]; then
+  echo "Usage: $(basename "$0") <raise|lower|mute-toggle|+N|-N>" >&2
+  exit 1
+fi
+
+load_config
+
+command -v ddcutil >/dev/null 2>&1 || fallback "$@"
+
+sink="$(omarchy-audio-output-sink 2>/dev/null || pactl get-default-sink 2>/dev/null || true)"
+[[ -n $sink ]] || fallback "$@"
+
+sink_desc="$(LC_ALL=C pactl list sinks 2>/dev/null | awk -v s="$sink" '
+  /^[[:space:]]*Name:/ { found = ($2 == s) }
+  found && /^[[:space:]]*Description:/ {
+    sub(/^[[:space:]]*Description:[[:space:]]*/, "")
+    print
+    exit
+  }
+')"
+
+# PipeWire/ALSA HDMI & DisplayPort sinks append the EDID monitor name in brackets,
+# e.g. "Navi 31 HDMI/DP Audio Digital Stereo (HDMI) [DELL S2725QC]".
+if [[ ! $sink_desc =~ \[([^][]+)\][[:space:]]*$ ]]; then
+  fallback "$@"
+fi
+monitor_name="${BASH_REMATCH[1]}"
+
+# Optional allowlist in ~/.config/omarchy-monitor-audio/config (comma-separated).
+if [[ -n $MONITORS ]]; then
+  matched=0
+  IFS=',' read -r -a allowed <<<"$MONITORS"
+  for item in "${allowed[@]}"; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    if [[ -n $item && $item == "$monitor_name" ]]; then
+      matched=1
+      break
+    fi
+  done
+  (( matched )) || fallback "$@"
+fi
+
+find_i2c_bus() {
+  local name="$1"
+  local d status bus_path
+  for d in /sys/class/drm/card*-*; do
+    [[ -d $d && -r $d/edid ]] || continue
+    status="$(cat "$d/status" 2>/dev/null || true)"
+    [[ $status == "connected" ]] || continue
+    grep -aFq "$name" "$d/edid" 2>/dev/null || continue
+
+    # DisplayPort connectors expose their own i2c-* child; HDMI uses the ddc symlink.
+    bus_path="$(find "$d" -maxdepth 1 -name 'i2c-*' -print -quit 2>/dev/null || true)"
+    if [[ -z $bus_path && -e $d/ddc ]]; then
+      bus_path="$(readlink -f "$d/ddc" 2>/dev/null || true)"
+    fi
+    if [[ $bus_path =~ i2c-([0-9]+)$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+bus="$(find_i2c_bus "$monitor_name" || true)"
+[[ -n $bus ]] || fallback "$@"
+
+state_dir="${XDG_RUNTIME_DIR:-/tmp}/omarchy-monitor-audio-volume"
+mkdir -p "$state_dir"
+safe_key="${monitor_name//[^A-Za-z0-9._-]/_}_i2c${bus}"
+state_lock="$state_dir/${safe_key}.state.lock"
+ddc_lock="$state_dir/${safe_key}.ddc.lock"
+target_file="$state_dir/${safe_key}.target"
+applied_file="$state_dir/${safe_key}.applied"
+ts_file="$state_dir/${safe_key}.ts"
+unsupported_file="$state_dir/${safe_key}.unsupported"
+mute_debounce_file="$state_dir/${safe_key}.mute.last"
+
+# Skip probing monitors that recently failed VCP 0x62 (e.g. TVs without DDC/CI).
+if [[ -r $unsupported_file ]]; then
+  now_check="$(date +%s)"
+  unsup_ts="$(cat "$unsupported_file" 2>/dev/null || echo 0)"
+  if [[ $unsup_ts =~ ^[0-9]+$ ]] && (( now_check - unsup_ts < UNSUPPORTED_TTL )); then
+    fallback "$@"
+  fi
+fi
+
+read_monitor_volume() {
+  local out
+  out="$(ddcutil --bus "$bus" getvcp 62 --terse 2>/dev/null)" || return 1
+  if [[ $out =~ ^VCP[[:space:]]+62[[:space:]]+C[[:space:]]+([0-9]+)[[:space:]]+([0-9]+) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+get_current_volume() {
+  local now cached_vol cached_ts hw_vol
+  now="$(date +%s)"
+  cached_vol="$(cat "$target_file" 2>/dev/null || true)"
+  cached_ts="$(cat "$ts_file" 2>/dev/null || echo 0)"
+
+  if [[ $cached_vol =~ ^[0-9]+$ ]] && (( now - cached_ts <= CACHE_TTL )); then
+    printf '%s\n' "$cached_vol"
+    return 0
+  fi
+
+  # Serialize with any in-flight DDC write before reading back hardware state.
+  hw_vol="$(
+    exec 8>"$ddc_lock"
+    flock 8
+    read_monitor_volume
+  )" || {
+    if [[ $cached_vol =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$cached_vol"
+      return 0
+    fi
+    printf '%s\n' "$now" >"$unsupported_file"
+    return 1
+  }
+
+  rm -f "$unsupported_file"
+  printf '%s\n' "$hw_vol" >"$target_file"
+  printf '%s\n' "$hw_vol" >"$applied_file"
+  printf '%s\n' "$now" >"$ts_file"
+  printf '%s\n' "$hw_vol"
+}
+
+volume_muted() {
+  [[ $(LC_ALL=C pactl get-sink-mute "$sink" 2>/dev/null) == *yes ]]
+}
+
+case "$action" in
+  raise) action="+${STEP}" ;;
+  lower) action="-${STEP}" ;;
+esac
+
+if [[ $action == "mute-toggle" ]]; then
+  now_us=${EPOCHREALTIME//[!0-9]/}
+  now_ms=$(( 10#$now_us / 1000 ))
+  last_ms=0
+  [[ -r $mute_debounce_file ]] && read -r last_ms <"$mute_debounce_file" || true
+  if (( now_ms - last_ms < 250 )); then
+    exit 0
+  fi
+  printf '%s\n' "$now_ms" >"$mute_debounce_file"
+
+  vol="$(
+    exec 9>"$state_lock"
+    flock 9
+    get_current_volume
+  )" || fallback "$@"
+
+  pactl set-sink-mute "$sink" toggle || exit 1
+
+  if volume_muted || (( vol == 0 )); then
+    icon="volume-muted"
+  else
+    pactl set-sink-volume "$sink" 100% 2>/dev/null || true
+    icon="volume-high"
+  fi
+
+  omarchy-osd -i "$icon" -p "$vol"
+  exit 0
+fi
+
+if [[ $action =~ ^([+-])([0-9]+)$ ]]; then
+  direction="${BASH_REMATCH[1]}"
+  step="${BASH_REMATCH[2]}"
+
+  next="$(
+    exec 9>"$state_lock"
+    flock 9
+    cur="$(get_current_volume)" || exit 1
+    if [[ $direction == "+" ]]; then
+      val=$(( cur + step ))
+      (( val <= 100 )) || val=100
+    else
+      val=$(( cur - step ))
+      (( val >= 0 )) || val=0
+    fi
+    printf '%s\n' "$val" >"$target_file"
+    printf '%s\n' "$(date +%s)" >"$ts_file"
+    printf '%s\n' "$val"
+  )" || fallback "$@"
+
+  # Pin PipeWire sink to 100% and unmute so the monitor is the sole volume control.
+  pactl set-sink-volume "$sink" 100% 2>/dev/null || true
+  pactl set-sink-mute "$sink" 0 2>/dev/null || true
+
+  if (( next == 0 )); then
+    icon="volume-muted"
+  else
+    icon="volume-high"
+  fi
+  omarchy-osd -i "$icon" -p "$next"
+
+  # Coalescing DDC/CI worker: applies the latest target without I2C contention.
+  (
+    exec 8>"$ddc_lock"
+    flock 8
+    while :; do
+      want="$(cat "$target_file" 2>/dev/null || true)"
+      applied="$(cat "$applied_file" 2>/dev/null || true)"
+      [[ $want =~ ^[0-9]+$ ]] || break
+      [[ $want == "$applied" ]] && break
+      ddcutil --bus "$bus" setvcp 62 "$want" --noverify >/dev/null 2>&1 || break
+      printf '%s\n' "$want" >"$applied_file"
+      printf '%s\n' "$(date +%s)" >"$ts_file"
+    done
+  ) </dev/null >/dev/null 2>&1 &
+
+  exit 0
+fi
+
+fallback "$@"
